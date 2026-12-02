@@ -38,7 +38,7 @@ class TwistEnv(gym.Env):
 
     def __init__(self, xml_path=DEFAULT_XML, goal_deg=360.0, tighten_sign=-1, lock_wrist=True,
                  random_yaw=True, n_settle=10, dense=False, stall_penalty=0.0, stall_steps=15,
-                 max_tilt_deg=30.0, max_drift_cm=5.0, render_mode=None):
+                                  max_tilt_deg=30.0, max_drift_cm=5.0, reward_scale=1.0, render_mode=None):
         super().__init__()
         m = self.model = mujoco.MjModel.from_xml_path(xml_path)
         self.data = mujoco.MjData(m)
@@ -48,6 +48,7 @@ class TwistEnv(gym.Env):
         self.sign, self.lock_wrist = tighten_sign, lock_wrist
         self.random_yaw, self.n_settle = random_yaw, n_settle
         self.dense = dense
+        self.reward_scale = reward_scale
         self.stall_penalty, self.stall_steps, self.idle = stall_penalty, stall_steps, 0
         self.cos_tilt = np.cos(np.radians(max_tilt_deg))
         self.max_drift = max_drift_cm / 100.0
@@ -151,6 +152,7 @@ class TwistEnv(gym.Env):
             r = -np.clip(des - ach, 0.0, 2 * np.pi) / (2 * np.pi)
         else:
             r = np.where(ach >= des - 1e-6, 0.0, -1.0)
+        r *= self.reward_scale
         if self.stall_penalty > 0 and info is not None:
             try:
                 if isinstance(info, dict):
@@ -228,7 +230,8 @@ if ENV_ID not in gym.registry:
                          "goal_deg": float(os.environ.get("TWIST_GOAL_DEG", "360")),
                          "dense": os.environ.get("TWIST_REWARD", "sparse") == "dense",
                          "stall_penalty": float(os.environ.get("TWIST_STALL", "0")),
-                         "stall_steps": int(os.environ.get("TWIST_STALL_STEPS", "15"))})
+                         "stall_steps": int(os.environ.get("TWIST_STALL_STEPS", "15")),
+                         "reward_scale": float(os.environ.get("TWIST_SCALE", "1"))})
 
 
 def selftest():
