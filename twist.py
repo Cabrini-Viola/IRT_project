@@ -38,7 +38,7 @@ class TwistEnv(gym.Env):
 
     def __init__(self, xml_path=DEFAULT_XML, goal_deg=360.0, tighten_sign=-1, lock_wrist=True,
                  random_yaw=True, n_settle=10, dense=False, stall_penalty=0.0, stall_steps=15,
-                                  max_tilt_deg=30.0, max_drift_cm=5.0, reward_scale=1.0, render_mode=None):
+                                  max_tilt_deg=30.0, max_drift_cm=5.0, reward_scale=1.0, smooth=0.0, render_mode=None):
         super().__init__()
         m = self.model = mujoco.MjModel.from_xml_path(xml_path)
         self.data = mujoco.MjData(m)
@@ -49,6 +49,7 @@ class TwistEnv(gym.Env):
         self.random_yaw, self.n_settle = random_yaw, n_settle
         self.dense = dense
         self.reward_scale = reward_scale
+        self.smooth, self.prev_a = smooth, np.zeros(20)
         self.stall_penalty, self.stall_steps, self.idle = stall_penalty, stall_steps, 0
         self.cos_tilt = np.cos(np.radians(max_tilt_deg))
         self.max_drift = max_drift_cm / 100.0
@@ -124,6 +125,8 @@ class TwistEnv(gym.Env):
 
     def _apply(self, action):
         a = np.clip(np.asarray(action, dtype=np.float64), -1, 1)
+        a = self.smooth * self.prev_a + (1 - self.smooth) * a
+        self.prev_a = a
         ctrl = self.center + a * self.half
         if self.lock_wrist:
             ctrl[self.wrist] = 0.0
@@ -174,6 +177,7 @@ class TwistEnv(gym.Env):
             else:
                 self.data.qpos[self.cube_q] = th
         mujoco.mj_forward(self.model, self.data)
+        self.prev_a = np.zeros(self.nu)
         for _ in range(self.n_settle):
             self._apply(np.zeros(self.nu))
         if self.free:
@@ -231,7 +235,8 @@ if ENV_ID not in gym.registry:
                          "dense": os.environ.get("TWIST_REWARD", "sparse") == "dense",
                          "stall_penalty": float(os.environ.get("TWIST_STALL", "0")),
                          "stall_steps": int(os.environ.get("TWIST_STALL_STEPS", "15")),
-                         "reward_scale": float(os.environ.get("TWIST_SCALE", "1"))})
+                         "reward_scale": float(os.environ.get("TWIST_SCALE", "1")),
+                         "smooth": float(os.environ.get("TWIST_SMOOTH", "0"))})
 
 
 def selftest():
