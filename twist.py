@@ -38,7 +38,7 @@ class TwistEnv(gym.Env):
 
     def __init__(self, xml_path=DEFAULT_XML, goal_deg=360.0, tighten_sign=-1, lock_wrist=True,
                  random_yaw=True, n_settle=10, dense=False, stall_penalty=0.0, stall_steps=15,
-                                  max_tilt_deg=30.0, max_drift_cm=5.0, reward_scale=1.0, smooth=0.0, render_mode=None):
+                                  max_tilt_deg=30.0, max_drift_cm=5.0, reward_scale=1.0, smooth=0.0, end_on_success=False, render_mode=None):
         super().__init__()
         m = self.model = mujoco.MjModel.from_xml_path(xml_path)
         self.data = mujoco.MjData(m)
@@ -49,6 +49,7 @@ class TwistEnv(gym.Env):
         self.random_yaw, self.n_settle = random_yaw, n_settle
         self.dense = dense
         self.reward_scale = reward_scale
+        self.end_on_success = end_on_success
         self.smooth, self.prev_a = smooth, np.zeros(20)
         self.stall_penalty, self.stall_steps, self.idle = stall_penalty, stall_steps, 0
         self.cos_tilt = np.cos(np.radians(max_tilt_deg))
@@ -204,7 +205,8 @@ class TwistEnv(gym.Env):
         info = {"is_success": float(self.best >= self.goal), "stall": stall, "valid": float(valid),
                 "angle_deg": float(np.degrees(ang)), "best_deg": float(np.degrees(self.best))}
         reward = float(self.compute_reward(obs["achieved_goal"], obs["desired_goal"], info))
-        return obs, reward, False, False, info
+        done = bool(self.end_on_success and self.best >= self.goal)
+        return obs, reward, done, False, info
 
     def render(self):
         if self.render_mode == "rgb_array":
@@ -236,7 +238,8 @@ if ENV_ID not in gym.registry:
                          "stall_penalty": float(os.environ.get("TWIST_STALL", "0")),
                          "stall_steps": int(os.environ.get("TWIST_STALL_STEPS", "15")),
                          "reward_scale": float(os.environ.get("TWIST_SCALE", "1")),
-                         "smooth": float(os.environ.get("TWIST_SMOOTH", "0"))})
+                         "smooth": float(os.environ.get("TWIST_SMOOTH", "0")),
+                         "end_on_success": os.environ.get("TWIST_END", "0") == "1"})
 
 
 def selftest():
@@ -340,7 +343,7 @@ def video():
             if not done:
                 img = Image.fromarray(raw.envs[0].render())
                 ImageDraw.Draw(img).text(
-                    (10, 10), f"episode {ep + 1}   cube turned {info['angle_deg']:+.0f} deg   goal 360",
+                    (10, 10), f"episode {ep + 1}   cube turned {info['angle_deg']:+.0f} deg   goal {np.degrees(raw.envs[0].unwrapped.goal):.0f}",
                     fill=(255, 255, 255))
                 frames.append(np.asarray(img))
         print(f"episode {ep + 1}: best {info['best_deg']:.0f} deg, final {info['angle_deg']:+.0f} deg, "
