@@ -1,6 +1,12 @@
-"""Generate the 'hand above a table in a factory' scene (cube locked to yaw, or free with friction)."""
+"""Generate the 'hand above a table in a factory' scene.
+
+Object: a cube (locked to yaw, or free with friction) or a hexagonal bolt head
+(built in, or imported from an STL; the hex is always locked to yaw).
+Writes demo/assets/hand/manipulate_block_touch_sensors_<tag>.xml
+"""
 import argparse, os, re, sys
 import mujoco
+import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from cube_utils import cube_model_path, ASSETS
@@ -9,27 +15,60 @@ ENV = "HandManipulateBlockRotateXYZ_ContinuousTouchSensors-v1"
 STOCK_MOUNT = '<body name="robot0:hand mount" pos="1 1.25 0.15" euler="1.5708 0 3.14159">'
 STOCK_OBJ = '<body name="object" pos="1 0.87 0.2">'
 STOCK_TGT = '<body name="target" pos="1 0.87 0.2">'
-CX, CY = 1.0, 0.87  # cube and table centre in the world frame
+CX, CY = 1.0, 0.87  # object and table centre in the world frame
 
 p = argparse.ArgumentParser()
-p.add_argument("--cube-size", type=float, default=2.5, help="2.5 = stock block")
+p.add_argument("--cube-size", type=float, default=2.5, help="cube: 2.5 = stock block")
+p.add_argument("--shape", choices=["cube", "hex"], default="cube")
+p.add_argument("--hex-across", type=float, default=4.0, help="built-in hex: width across flats, cm")
+p.add_argument("--hex-height", type=float, default=2.5, help="built-in hex: height, cm")
+p.add_argument("--mesh", default=None, help="STL of the head (bolt axis = Z); implies --shape hex")
+p.add_argument("--mesh-scale", type=float, default=0.001, help="0.001 if the STL is in mm")
 p.add_argument("--mount-pos", default="1 0.87 0.55", help="x y z of the forearm mount")
 p.add_argument("--mount-euler", default="3.14159 0 0", help="3.14159 0 0 = fingers pointing down")
 p.add_argument("--palm-height", type=float, default=None, help="cm from the table to the palm body")
 p.add_argument("--table-height", type=float, default=75.0, help="cm from the factory floor to the table top")
 p.add_argument("--plain", action="store_true", help="no table or factory (floor at the table height)")
 p.add_argument("--free-cube", action="store_true", help="cube is a free body resting on the table (with friction)")
-p.add_argument("--damping", type=float, default=0.01, help="hinge damping (locked cube only)")
-p.add_argument("--frictionloss", type=float, default=0.0, help="hinge friction loss (locked cube only)")
-p.add_argument("--mu-table", type=float, default=0.5, help="sliding friction, table <-> cube")
-p.add_argument("--mu-cube", type=float, default=1.0, help="sliding friction on the cube's own faces (hand <-> cube)")
+p.add_argument("--damping", type=float, default=0.01, help="hinge damping (locked object only)")
+p.add_argument("--frictionloss", type=float, default=0.0, help="hinge friction loss (locked object only)")
+p.add_argument("--mu-table", type=float, default=0.5, help="sliding friction, table <-> free cube")
+p.add_argument("--mu-cube", type=float, default=1.0, help="sliding friction on the free cube's faces (hand <-> cube)")
 p.add_argument("--torsional", type=float, default=0.005, help="torsional friction coefficient (length units)")
 p.add_argument("--rolling", type=float, default=0.0001, help="rolling friction coefficient")
 p.add_argument("--tag", default="ws", help="name suffix of the generated files")
 args = p.parse_args()
+if args.mesh:
+    args.shape = "hex"
+
+
+def stl_bounds(path, scale):
+    """Corners (min, max) of an STL file, in metres. Reads binary and ASCII STL."""
+    raw = open(path, "rb").read()
+    n = int(np.frombuffer(raw[80:84], dtype="<u4")[0])
+    if 84 + 50 * n == len(raw):  # binary STL
+        dt = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
+        pts = np.frombuffer(raw[84:], dtype=dt, count=n)["v"].reshape(-1, 3).astype(float)
+    else:  # ASCII STL
+        pts = np.array([[float(x) for x in l.split()[1:4]]
+                        for l in raw.decode().splitlines() if l.strip().startswith("vertex")])
+    pts = pts * scale
+    return pts.min(0), pts.max(0)
+
 
 hand_dir = os.path.join(ASSETS, "hand")
-half = args.cube_size / 100.0
+half = args.cube_size / 100.0          # cube: half side; hex: half height
+_off, _lo, _hi = (0.0, 0.0, 0.0), None, None
+if args.shape == "hex":
+    half = args.hex_height / 200.0
+    if args.mesh:
+        args.mesh = os.path.abspath(args.mesh)
+        _lo, _hi = stl_bounds(args.mesh, args.mesh_scale)
+        _off = tuple(float(v) for v in -(_lo + _hi) / 2)   # move the mesh centre to the hinge axis
+        half = float((_hi[2] - _lo[2]) / 2)
+        print(f"imported head: {[round(1000 * float(v), 1) for v in (_hi - _lo)]} mm (x, y, z), "
+              f"shifted by {[round(1000 * v, 1) for v in _off]} mm to centre it")
+
 scene_stock = open(cube_model_path(ENV, args.cube_size)).read()
 robot_stock = open(os.path.join(hand_dir, "robot_touch_sensors_92.xml")).read()
 assert "robot_touch_sensors_92.xml" in scene_stock and STOCK_MOUNT in robot_stock
@@ -116,10 +155,46 @@ def add_factory(scene):
     return scene.replace("@@FACTORY@@", factory_xml(th))
 
 
+def hexify(scene):
+    """Replace the cube by a hexagonal head (and its target ghost)."""
+    import math
+    if args.mesh:
+        s = args.mesh_scale
+        mesh = f'<mesh name="ws:hex" file="{args.mesh}" scale="{s} {s} {s}"></mesh>'
+        R, h = float((_hi[0] - _lo[0]) / 2), half
+    else:
+        R = args.hex_across / 100.0 / math.sqrt(3)   # corner radius
+        h = args.hex_height / 200.0                   # half height
+        pts = [(R * math.cos(math.radians(60 * k)), R * math.sin(math.radians(60 * k))) for k in range(6)]
+        verts = " ".join(f"{x:.5f} {y:.5f} {z:.5f}" for z in (-h, h) for x, y in pts)
+        mesh = f'<mesh name="ws:hex" vertex="{verts}"></mesh>'
+    scene, n = re.subn(r'(<include file="shared_asset[^"]*"></include>)',
+                       lambda m: m.group(1) + "\n" + mesh, scene, count=1)
+    assert n == 1, "asset include not found"
+    pos = f'pos="{_off[0]:.5f} {_off[1]:.5f} {_off[2]:.5f}"'
+    mark = (f'<geom name="hex_mark" type="box" pos="{R / 2:.4f} 0 {h + 0.0005:.4f}" '
+            f'size="{R / 2:.4f} 0.002 0.0005" rgba="0.9 0.1 0.1 1" contype="0" conaffinity="0" mass="0"></geom>')
+    obj = (f'<geom name="object" type="mesh" mesh="ws:hex" {pos} rgba="0.72 0.74 0.78 1" '
+           'condim="4" density="567"></geom>' + mark)
+    scene, n = re.subn(r'<geom name="object" type="box"[^>]*></geom>', lambda m: obj, scene)
+    assert n == 1, "object geom not found"
+    scene, n = re.subn(r'<geom name="object_hidden"[^>]*></geom>', "", scene)
+    assert n == 1, "object_hidden geom not found"
+    scene, n = re.subn(r'<geom name="target" type="box"[^>]*></geom>',
+                       f'<geom name="target" type="mesh" mesh="ws:hex" {pos} rgba="0.2 0.9 0.2 0.25" '
+                       'group="2" contype="0" conaffinity="0"></geom>', scene)
+    assert n == 1, "target geom not found"
+    return scene
+
+
 scene_base = scene_stock.replace("robot_touch_sensors_92.xml", f"robot_touch_sensors_92_{args.tag}.xml")
 for stock, name in ((STOCK_OBJ, "object"), (STOCK_TGT, "target")):
     assert stock in scene_base, f"{name} body not found"
     scene_base = scene_base.replace(stock, f'<body name="{name}" pos="1 0.87 {half:.4f}">')
+
+if args.shape == "hex":
+    assert not args.free_cube, "the hex head is only available locked (yaw only) for now"
+    scene_base = hexify(scene_base)
 
 if args.free_cube:
     # free body: the cube's own faces carry the hand<->cube friction, the table pair is set below
@@ -169,8 +244,13 @@ if args.palm_height is not None:
     mp[2] += args.palm_height / 100.0 - d.xpos[pid][2]
     out_scene = write(" ".join(f"{v:.4f}" for v in mp))
     print(f"palm body placed {args.palm_height} cm above the table (mount z = {mp[2]:.4f})")
-mode = (f"FREE cube, mu table {args.mu_table}, mu cube/hand {args.mu_cube}, "
-        f"torsional {args.torsional}, rolling {args.rolling}" if args.free_cube
-        else f"cube locked to yaw (damping {args.damping}, frictionloss {args.frictionloss})")
+if args.shape == "hex":
+    what = "hex head from STL" if args.mesh else f"hex head {args.hex_across} x {args.hex_height} cm"
+    mode = f"{what}, locked to yaw (damping {args.damping}, frictionloss {args.frictionloss})"
+elif args.free_cube:
+    mode = (f"FREE cube, mu table {args.mu_table}, mu cube/hand {args.mu_cube}, "
+            f"torsional {args.torsional}, rolling {args.rolling}")
+else:
+    mode = f"cube locked to yaw (damping {args.damping}, frictionloss {args.frictionloss})"
 print(mode)
 print("wrote", out_scene)
