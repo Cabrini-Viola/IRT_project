@@ -351,6 +351,56 @@ def video():
     imageio.mimsave(out, frames, fps=25)
     print("saved", out, f"({len(frames)} frames)")
 
+def synergies():
+    """python twist.py synergies MODEL.zip VECNORM.pkl OUT.pkl [K] [EPISODES]
+    Stage B: roll out a trained full-action agent, keep the commands of its successful episodes
+    (up to the moment of success), fit PCA synergies and save them for --synergy-path."""
+    import pickle
+    import sac_her_pipeline as P
+    from sklearn.decomposition import PCA
+    from stable_baselines3 import SAC
+    from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+    from synergy import SpatialSynergy, R2
+    a = sys.argv[2:]
+    model_zip, vec_pkl, out = a[0], a[1], a[2]
+    K = int(a[3]) if len(a) > 3 else 5
+    n_ep = int(a[4]) if len(a) > 4 else 300
+    raw = DummyVecEnv([P.make_full_env(ENV_ID)])
+    env = VecNormalize.load(vec_pkl, raw)
+    env.training, env.norm_reward = False, False
+    model = SAC.load(model_zip, env=env, device="cpu")
+    wrist = raw.envs[0].unwrapped.wrist
+    chunks = []
+    for _ in range(n_ep):
+        obs, done, acts, t_ok = env.reset(), False, [], None
+        while not done:
+            act, _ = model.predict(obs, deterministic=True)
+            acts.append(act[0].copy())
+            obs, _, dones, infos = env.step(act)
+            done = bool(dones[0])
+            if t_ok is None and infos[0].get("is_success", 0) >= 1:
+                t_ok = len(acts)
+        if t_ok is not None:
+            chunks.append(np.array(acts[:t_ok]))
+    if not chunks:
+        print("no successful episodes, nothing to fit")
+        return
+    acts = np.concatenate(chunks, axis=0)
+    acts[:, wrist] = 0.0                      # the wrist is locked: keep it out of the synergies
+    print(f"{len(chunks)}/{n_ep} episodes succeeded, {len(acts)} command samples")
+    data = acts[None]                          # shape (1, samples, 20)
+    full = PCA().fit(acts)
+    print("variance explained by the first 1..8 components:",
+          np.round(np.cumsum(full.explained_variance_ratio_)[:8], 3))
+    syn = SpatialSynergy(K, method="pca")
+    syn.extract(data)
+    act = syn.encode(data)
+    print(f"K={K}: reconstruction R2 = {R2(data, syn.decode(act)):.3f}")
+    print(f"99.9% of the synergy activities are smaller than {np.percentile(np.abs(act), 99.9):.2f}")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    with open(out, "wb") as f:
+        pickle.dump(syn, f)
+    print("saved", out)
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -360,6 +410,8 @@ if __name__ == "__main__":
         progress()
     elif cmd == "video":
         video()
+    elif cmd == "synergies":
+        synergies()
     else:
         if float(os.environ.get("TWIST_STALL", "0")) > 0:
             # make hindsight replay store and pass the info dicts (with the stall flag) to compute_reward
