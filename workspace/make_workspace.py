@@ -34,6 +34,7 @@ p.add_argument("--damping", type=float, default=0.01, help="hinge damping (locke
 p.add_argument("--frictionloss", type=float, default=0.0, help="hinge friction loss (locked object only)")
 p.add_argument("--mu-table", type=float, default=0.5, help="sliding friction, table <-> free cube")
 p.add_argument("--mu-cube", type=float, default=1.0, help="sliding friction on the free cube's faces (hand <-> cube)")
+p.add_argument("--mass", type=float, default=None, help="hex head: mass in grams (default: density 567 kg/m3)")
 p.add_argument("--torsional", type=float, default=0.005, help="torsional friction coefficient (length units)")
 p.add_argument("--rolling", type=float, default=0.0001, help="rolling friction coefficient")
 p.add_argument("--tag", default="ws", help="name suffix of the generated files")
@@ -174,8 +175,10 @@ def hexify(scene):
     pos = f'pos="{_off[0]:.5f} {_off[1]:.5f} {_off[2]:.5f}"'
     mark = (f'<geom name="hex_mark" type="box" pos="{R / 2:.4f} 0 {h + 0.0005:.4f}" '
             f'size="{R / 2:.4f} 0.002 0.0005" rgba="0.9 0.1 0.1 1" contype="0" conaffinity="0" mass="0"></geom>')
+    dens = f'mass="{args.mass / 1000:.5f}"' if args.mass else 'density="567"'
+    fric = f' friction="{args.mu_cube} {args.torsional} {args.rolling}"' if args.free_cube else ""
     obj = (f'<geom name="object" type="mesh" mesh="ws:hex" {pos} rgba="0.72 0.74 0.78 1" '
-           'condim="4" density="567"></geom>' + mark)
+           f'condim="4" {dens}{fric}></geom>' + mark)
     scene, n = re.subn(r'<geom name="object" type="box"[^>]*></geom>', lambda m: obj, scene)
     assert n == 1, "object geom not found"
     scene, n = re.subn(r'<geom name="object_hidden"[^>]*></geom>', "", scene)
@@ -193,15 +196,15 @@ for stock, name in ((STOCK_OBJ, "object"), (STOCK_TGT, "target")):
     scene_base = scene_base.replace(stock, f'<body name="{name}" pos="1 0.87 {half:.4f}">')
 
 if args.shape == "hex":
-    assert not args.free_cube, "the hex head is only available locked (yaw only) for now"
     scene_base = hexify(scene_base)
 
 if args.free_cube:
     # free body: the cube's own faces carry the hand<->cube friction, the table pair is set below
-    scene_base, n = re.subn(r'<geom name="object" type="box"',
-                            f'<geom name="object" friction="{args.mu_cube} {args.torsional} {args.rolling}" type="box"',
-                            scene_base)
-    assert n == 1, "cube geom not found"
+    if args.shape == "cube":
+        scene_base, n = re.subn(r'<geom name="object" type="box"',
+                                f'<geom name="object" friction="{args.mu_cube} {args.torsional} {args.rolling}" type="box"',
+                                scene_base)
+        assert n == 1, "cube geom not found"
     old = f'<body name="object" pos="1 0.87 {half:.4f}">'
     scene_base = scene_base.replace(old, f'<body name="object" pos="1 0.87 {half + 0.0005:.4f}">')
 else:
@@ -246,7 +249,11 @@ if args.palm_height is not None:
     print(f"palm body placed {args.palm_height} cm above the table (mount z = {mp[2]:.4f})")
 if args.shape == "hex":
     what = "hex head from STL" if args.mesh else f"hex head {args.hex_across} x {args.hex_height} cm"
-    mode = f"{what}, locked to yaw (damping {args.damping}, frictionloss {args.frictionloss})"
+    if args.free_cube:
+        mode = (f"{what}, FREE body, mass {args.mass or 'density 567'} g, mu table {args.mu_table}, "
+                f"mu head/hand {args.mu_cube}")
+    else:
+        mode = f"{what}, locked to yaw (damping {args.damping}, frictionloss {args.frictionloss})"
 elif args.free_cube:
     mode = (f"FREE cube, mu table {args.mu_table}, mu cube/hand {args.mu_cube}, "
             f"torsional {args.torsional}, rolling {args.rolling}")
