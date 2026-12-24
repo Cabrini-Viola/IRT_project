@@ -320,19 +320,39 @@ def progress():
     print(f"20 episodes: best angle mean {np.mean(best):.0f} deg, median {np.median(best):.0f}, "
           f"max {np.max(best):.0f} | final angle mean {np.mean(final):+.0f} | success {np.mean(succ):.0%}")
 
-
 def video():
-    """python twist.py video MODEL.zip VECNORM.pkl OUT.mp4 [EPISODES]   (set MUJOCO_GL=egl)"""
+    """python twist.py video MODEL.zip VECNORM.pkl OUT.mp4 [EPISODES [SYNERGY.pkl [ACT_SCALE]]]  (MUJOCO_GL=egl)"""
     import imageio
+    import pickle
     from PIL import Image, ImageDraw
     from stable_baselines3 import SAC
     from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
     model_zip, vec_pkl, out = sys.argv[2:5]
     n_ep = int(sys.argv[5]) if len(sys.argv) > 5 else 5
-    raw = DummyVecEnv([lambda: gym.make(ENV_ID, render_mode="rgb_array")])
+    syn, scale = None, 3.0
+    if len(sys.argv) > 6:
+        syn = pickle.load(open(sys.argv[6], "rb"))
+        if isinstance(syn, dict):
+            syn = syn["synergy_model"]
+        scale = float(sys.argv[7]) if len(sys.argv) > 7 else 3.0
+
+    class Decode(gym.ActionWrapper):
+        def __init__(self, env):
+            super().__init__(env)
+            self.action_space = spaces.Box(-scale, scale, (syn.n_synergies,), dtype=np.float32)
+
+        def action(self, a):
+            return np.clip(syn.decode(np.asarray(a, dtype=float).reshape(1, 1, -1))[0, 0], -1, 1)
+
+    def make():
+        e = gym.make(ENV_ID, render_mode="rgb_array")
+        return e if syn is None else Decode(e)
+
+    raw = DummyVecEnv([make])
     env = VecNormalize.load(vec_pkl, raw)
     env.training, env.norm_reward = False, False
     model = SAC.load(model_zip, env=env, device="cpu")
+    goal = np.degrees(raw.envs[0].unwrapped.goal)
     frames = []
     for ep in range(n_ep):
         obs, done = env.reset(), False
@@ -343,64 +363,13 @@ def video():
             if not done:
                 img = Image.fromarray(raw.envs[0].render())
                 ImageDraw.Draw(img).text(
-                    (10, 10), f"episode {ep + 1}   cube turned {info['angle_deg']:+.0f} deg   goal {np.degrees(raw.envs[0].unwrapped.goal):.0f}",
+                    (10, 10), f"episode {ep + 1}   turned {info['angle_deg']:+.0f} deg   goal {goal:.0f}",
                     fill=(255, 255, 255))
                 frames.append(np.asarray(img))
         print(f"episode {ep + 1}: best {info['best_deg']:.0f} deg, final {info['angle_deg']:+.0f} deg, "
               f"success {info['is_success']:.0f}")
     imageio.mimsave(out, frames, fps=25)
     print("saved", out, f"({len(frames)} frames)")
-
-def synergies():
-    """python twist.py synergies MODEL.zip VECNORM.pkl OUT.pkl [K] [EPISODES]
-    Stage B: roll out a trained full-action agent, keep the commands of its successful episodes
-    (up to the moment of success), fit PCA synergies and save them for --synergy-path."""
-    import pickle
-    import sac_her_pipeline as P
-    from sklearn.decomposition import PCA
-    from stable_baselines3 import SAC
-    from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
-    from synergy import SpatialSynergy, R2
-    a = sys.argv[2:]
-    model_zip, vec_pkl, out = a[0], a[1], a[2]
-    K = int(a[3]) if len(a) > 3 else 5
-    n_ep = int(a[4]) if len(a) > 4 else 300
-    raw = DummyVecEnv([P.make_full_env(ENV_ID)])
-    env = VecNormalize.load(vec_pkl, raw)
-    env.training, env.norm_reward = False, False
-    model = SAC.load(model_zip, env=env, device="cpu")
-    wrist = raw.envs[0].unwrapped.wrist
-    chunks = []
-    for _ in range(n_ep):
-        obs, done, acts, t_ok = env.reset(), False, [], None
-        while not done:
-            act, _ = model.predict(obs, deterministic=True)
-            acts.append(act[0].copy())
-            obs, _, dones, infos = env.step(act)
-            done = bool(dones[0])
-            if t_ok is None and infos[0].get("is_success", 0) >= 1:
-                t_ok = len(acts)
-        if t_ok is not None:
-            chunks.append(np.array(acts[:t_ok]))
-    if not chunks:
-        print("no successful episodes, nothing to fit")
-        return
-    acts = np.concatenate(chunks, axis=0)
-    acts[:, wrist] = 0.0                      # the wrist is locked: keep it out of the synergies
-    print(f"{len(chunks)}/{n_ep} episodes succeeded, {len(acts)} command samples")
-    data = acts[None]                          # shape (1, samples, 20)
-    full = PCA().fit(acts)
-    print("variance explained by the first 1..8 components:",
-          np.round(np.cumsum(full.explained_variance_ratio_)[:8], 3))
-    syn = SpatialSynergy(K, method="pca")
-    syn.extract(data)
-    act = syn.encode(data)
-    print(f"K={K}: reconstruction R2 = {R2(data, syn.decode(act)):.3f}")
-    print(f"99.9% of the synergy activities are smaller than {np.percentile(np.abs(act), 99.9):.2f}")
-    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    with open(out, "wb") as f:
-        pickle.dump(syn, f)
-    print("saved", out)
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
